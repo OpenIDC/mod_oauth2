@@ -15,6 +15,10 @@
   between two locations that both verify DPoP, with different OAuth2TokenVerify
   configurations, is refused
   thanks Yonghwa Lee, Xint by Theori (GHSA-wgw3-9jhh-8g9h)
+- depend on liboauth2 >= 2.4.1, which no longer shares cached token
+  verification results between differently configured verifiers
+  (GHSA-7x8v-4x57-72gj)
+- release 4.2.1
 
 08/01/2026
 - document the "encoding" option on OAuth2TargetPass, which controls how claim
