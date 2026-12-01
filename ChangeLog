@@ -1,3 +1,21 @@
+12/01/2026
+- security: do not recycle the user from the parent/prior request in
+  sub-requests and internal redirects; any non-NULL r->user, including the
+  empty user set by another module's anonymous "pass" mode or a user
+  authenticated by a different module or OAuth2TokenVerify configuration, was
+  accepted for a separately OAuth2-protected location reached through e.g.
+  DirectoryIndex or a WebDAV COPY/MOVE Destination, without verifying a token;
+  the token that was accepted for the request is now what counts there: its
+  result stands when the OAuth2TokenVerify configuration of the target
+  location is the same as the one that accepted it, as it is for the index
+  file of a directory, and otherwise the token is verified against the target
+  location's configuration; without such a token the request is handled as
+  any other and refused when it carries none
+  NB: a DPoP proof is accepted once, so a sub-request or internal redirect
+  between two locations that both verify DPoP, with different OAuth2TokenVerify
+  configurations, is refused
+  thanks Yonghwa Lee, Xint by Theori (GHSA-wgw3-9jhh-8g9h)
+
 08/01/2026
 - document the "encoding" option on OAuth2TargetPass, which controls how claim
   values are encoded into headers and environment variables; a claim value is

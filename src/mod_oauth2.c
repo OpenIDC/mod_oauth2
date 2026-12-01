@@ -22,6 +22,7 @@
 
 #include <oauth2/apache.h>
 #include <oauth2/cfg.h>
+#include <oauth2/jose.h>
 #include <oauth2/mem.h>
 #include <oauth2/oauth2.h>
 #include <oauth2/proto.h>
@@ -42,6 +43,9 @@ OAUTH2_APACHE_LOG(oauth2)
 typedef struct oauth2_cfg_dir_t {
 	oauth2_cfg_source_token_t *source_token;
 	oauth2_cfg_token_verify_t *verify;
+	// identifies what the verifiers in "verify" were configured with: two
+	// locations with the same value verify a token in the same way
+	char *verify_id;
 	oauth2_cfg_target_pass_t *target_pass;
 } oauth2_cfg_dir_t;
 
@@ -51,6 +55,8 @@ static apr_status_t oauth2_cfg_dir_cleanup(void *data)
 	oauth2_cfg_source_token_free(NULL, cfg->source_token);
 	if (cfg->verify)
 		oauth2_cfg_token_verify_free(NULL, cfg->verify);
+	if (cfg->verify_id)
+		oauth2_mem_free(cfg->verify_id);
 	oauth2_cfg_target_pass_free(NULL, cfg->target_pass);
 	oauth2_mem_free(cfg);
 	return APR_SUCCESS;
@@ -61,6 +67,7 @@ static void *oauth2_cfg_dir_create(apr_pool_t *pool, char *path)
 	oauth2_cfg_dir_t *cfg = oauth2_mem_alloc(sizeof(oauth2_cfg_dir_t));
 	cfg->source_token = oauth2_cfg_source_token_init(NULL);
 	cfg->verify = NULL;
+	cfg->verify_id = NULL;
 	cfg->target_pass = oauth2_cfg_target_pass_init(NULL);
 	apr_pool_cleanup_register(pool, cfg, oauth2_cfg_dir_cleanup,
 				  oauth2_cfg_dir_cleanup);
@@ -77,43 +84,157 @@ static void *oauth2_cfg_dir_merge(apr_pool_t *pool, void *b, void *a)
 	cfg->verify = add->verify
 			  ? oauth2_cfg_token_verify_clone(NULL, add->verify)
 			  : oauth2_cfg_token_verify_clone(NULL, base->verify);
+	cfg->verify_id =
+	    oauth2_strdup(add->verify ? add->verify_id : base->verify_id);
 	oauth2_cfg_target_pass_merge(NULL, cfg->target_pass, base->target_pass,
 				     add->target_pass);
 	return cfg;
 }
 
-#define OAUTH2_REQUEST_STATE_KEY_CLAIMS "C"
+/*
+ * OAuth2TokenVerify: add the verifier and fold what it was configured with
+ * into the digest that identifies the verifiers of this location; each
+ * argument is preceded by its length so that different directives never
+ * serialize to the same string
+ */
+static char *oauth2_cfg_dir_token_verify_add(oauth2_log_t *log,
+					     oauth2_cfg_dir_t *cfg,
+					     const char *type,
+					     const char *value,
+					     const char *options)
+{
+	const char *args[] = {type, value, options};
+	char *rv = NULL, *src = NULL;
+	size_t i = 0;
 
-static int oauth2_request_handler(oauth2_cfg_source_token_t *cfg,
-				  oauth2_cfg_token_verify_t *verify,
-				  oauth2_cfg_target_pass_t *target_pass,
+	rv = oauth2_cfg_token_verify_add_options(log, &cfg->verify, type, value,
+						 options);
+	if (rv != NULL)
+		goto end;
+
+	src = oauth2_strdup(cfg->verify_id);
+	for (i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+		src = oauth2_intadd(src, NULL, NULL,
+				    args[i] ? (int)strlen(args[i]) : -1);
+		src = oauth2_stradd(src, ":", args[i], NULL);
+	}
+
+	// without a digest the location is never taken to verify like another
+	if (cfg->verify_id)
+		oauth2_mem_free(cfg->verify_id);
+	cfg->verify_id = NULL;
+	if (src != NULL)
+		oauth2_jose_hash2s(log, OAUTH2_JOSE_OPENSSL_ALG_SHA256, src,
+				   &cfg->verify_id);
+
+end:
+
+	if (src)
+		oauth2_mem_free(src);
+
+	return rv;
+}
+
+#define OAUTH2_REQUEST_STATE_KEY_CLAIMS "C"
+#define OAUTH2_REQUEST_STATE_KEY_ACCEPTED "A"
+
+#define OAUTH2_REQUEST_STATE_ACCEPTED_TOKEN "token"
+#define OAUTH2_REQUEST_STATE_ACCEPTED_VERIFIER "verifier"
+
+/*
+ * what was accepted for the request of the client: the token it presented and
+ * the configuration of the verifiers that accepted it
+ */
+static void oauth2_request_state_set_accepted(oauth2_apache_request_ctx_t *ctx,
+					      const char *token,
+					      const char *verify_id)
+{
+	json_t *json = json_object();
+	json_object_set_new(json, OAUTH2_REQUEST_STATE_ACCEPTED_TOKEN,
+			    json_string(token));
+	if (verify_id != NULL)
+		json_object_set_new(json,
+				    OAUTH2_REQUEST_STATE_ACCEPTED_VERIFIER,
+				    json_string(verify_id));
+	oauth2_apache_request_state_set_json(
+	    ctx, OAUTH2_REQUEST_STATE_KEY_ACCEPTED, json);
+	json_decref(json);
+}
+
+static bool oauth2_request_state_get_accepted(oauth2_apache_request_ctx_t *ctx,
+					      char **token, char **verify_id)
+{
+	json_t *json = NULL;
+
+	oauth2_apache_request_state_get_json(
+	    ctx, OAUTH2_REQUEST_STATE_KEY_ACCEPTED, &json);
+	if (json == NULL)
+		return false;
+
+	*token = oauth2_strdup(json_string_value(
+	    json_object_get(json, OAUTH2_REQUEST_STATE_ACCEPTED_TOKEN)));
+	*verify_id = oauth2_strdup(json_string_value(
+	    json_object_get(json, OAUTH2_REQUEST_STATE_ACCEPTED_VERIFIER)));
+	json_decref(json);
+
+	return (*token != NULL);
+}
+
+static int oauth2_request_handler(request_rec *r, oauth2_cfg_dir_t *cfg,
 				  oauth2_apache_request_ctx_t *ctx,
 				  bool error_if_no_token_found)
 {
 	int rv = DECLINED;
 	json_t *json_token = NULL;
-	char *source_token = NULL;
+	char *source_token = NULL, *accepted_by = NULL, *user = NULL;
+	bool accepted = false, same_verifier = false;
 	oauth2_http_status_code_t status_code = 0;
 
 	oauth2_debug(ctx->log, "enter");
 
-	oauth2_apache_scrub_headers(ctx, target_pass);
+	/*
+	 * liboauth2 keeps a single context for the request of the client, so
+	 * in a sub-request or after an internal redirect - e.g. the one that
+	 * serves a DirectoryIndex - ctx->r is the request that was handled
+	 * before rather than r, and the token is no longer in it when it was
+	 * stripped, which is the default. When a token was accepted for it,
+	 * continue with that token: its result stands when the verifiers of
+	 * this location are configured exactly as the ones that accepted it,
+	 * otherwise it is verified against the verifiers of this location.
+	 * The user of the previous request is never taken over as such.
+	 */
+	accepted =
+	    oauth2_request_state_get_accepted(ctx, &source_token, &accepted_by);
+	same_verifier = accepted && (cfg->verify_id != NULL) &&
+			(accepted_by != NULL) &&
+			(strcmp(cfg->verify_id, accepted_by) == 0);
 
-	source_token = oauth2_get_source_token(
-	    ctx->log, cfg, ctx->request, &oauth2_apache_server_callback_funcs,
-	    ctx->r);
-	if (source_token == NULL) {
-		if (error_if_no_token_found) {
-			rv = oauth2_apache_return_www_authenticate(
-			    cfg, ctx, HTTP_UNAUTHORIZED,
-			    OAUTH2_ERROR_INVALID_REQUEST,
-			    "No bearer token found in the request.");
+	if (accepted == false) {
+
+		oauth2_apache_scrub_headers(ctx, cfg->target_pass);
+
+		source_token = oauth2_get_source_token(
+		    ctx->log, cfg->source_token, ctx->request,
+		    &oauth2_apache_server_callback_funcs, ctx->r);
+		if (source_token == NULL) {
+			if (error_if_no_token_found) {
+				rv = oauth2_apache_return_www_authenticate(
+				    cfg->source_token, ctx, HTTP_UNAUTHORIZED,
+				    OAUTH2_ERROR_INVALID_REQUEST,
+				    "No bearer token found in the request.");
+			}
+			goto end;
 		}
-		goto end;
 	}
 
-	if (oauth2_token_verify(ctx->log, ctx->request, verify, source_token,
-				&json_token, &status_code) == false) {
+	if (same_verifier)
+		oauth2_apache_request_state_get_json(
+		    ctx, OAUTH2_REQUEST_STATE_KEY_CLAIMS, &json_token);
+
+	if ((json_token == NULL) &&
+	    (oauth2_token_verify(ctx->log, ctx->request, cfg->verify,
+				 source_token, &json_token,
+				 &status_code) == false)) {
 		// a server error is relayed as-is; anything else results in a
 		// 401 with a WWW-Authenticate header, including a status code
 		// that was left unset (0) by an older liboauth2, since
@@ -123,7 +244,7 @@ static int oauth2_request_handler(oauth2_cfg_source_token_t *cfg,
 			rv = status_code;
 		} else {
 			rv = oauth2_apache_return_www_authenticate(
-			    cfg, ctx,
+			    cfg->source_token, ctx,
 			    ((status_code >= 400) && (status_code < 500))
 				? status_code
 				: HTTP_UNAUTHORIZED,
@@ -133,17 +254,34 @@ static int oauth2_request_handler(oauth2_cfg_source_token_t *cfg,
 		goto end;
 	}
 
-	if (oauth2_apache_set_request_user(target_pass, ctx, json_token) ==
+	user = ctx->r->user;
+	if (oauth2_apache_set_request_user(cfg->target_pass, ctx, json_token) ==
 	    false) {
 		rv = oauth2_apache_return_www_authenticate(
-		    cfg, ctx, HTTP_UNAUTHORIZED, OAUTH2_ERROR_INVALID_TOKEN,
+		    cfg->source_token, ctx, HTTP_UNAUTHORIZED,
+		    OAUTH2_ERROR_INVALID_TOKEN,
 		    "Could not determine remote user.");
 		goto end;
 	}
+	if (r != ctx->r) {
+		// the user was set on the request that the context belongs to
+		r->user = ctx->r->user;
+		ctx->r->user = user;
+	}
 
-	oauth2_apache_request_state_set_json(
-	    ctx, OAUTH2_REQUEST_STATE_KEY_CLAIMS, json_token);
-	oauth2_apache_target_pass(ctx, target_pass, source_token, json_token);
+	if (same_verifier == false) {
+		// the first time for this request, or a token that was accepted
+		// by differently configured verifiers before: what is passed on
+		// is what the verifiers of this location make of it
+		if (accepted)
+			oauth2_apache_scrub_headers(ctx, cfg->target_pass);
+		oauth2_apache_request_state_set_json(
+		    ctx, OAUTH2_REQUEST_STATE_KEY_CLAIMS, json_token);
+		oauth2_request_state_set_accepted(ctx, source_token,
+						  cfg->verify_id);
+		oauth2_apache_target_pass(ctx, cfg->target_pass, source_token,
+					  json_token);
+	}
 
 	rv = OK;
 
@@ -151,6 +289,8 @@ end:
 
 	if (source_token)
 		oauth2_mem_free(source_token);
+	if (accepted_by)
+		oauth2_mem_free(accepted_by);
 	if (json_token)
 		json_decref(json_token);
 
@@ -167,24 +307,11 @@ static int oauth2_check_user_id_handler(request_rec *r)
 	if (ap_auth_type(r) == NULL)
 		return DECLINED;
 
-	if (ap_is_initial_req(r) == 0) {
-
-		if (r->main != NULL)
-			r->user = r->main->user;
-		else if (r->prev != NULL)
-			r->user = r->prev->user;
-
-		if (r->user != NULL) {
-
-			ap_log_rerror(
-			    APLOG_MARK, APLOG_DEBUG, 0, r,
-			    "recycling user '%s' from initial request "
-			    "for sub-request",
-			    r->user);
-
-			return OK;
-		}
-	}
+	// NB: r->user is not recycled from r->main or r->prev for non-initial
+	// requests: whatever set it there - another module, an anonymous
+	// "pass" mode, a location with other verifiers - says nothing about
+	// this location; oauth2_request_handler decides what a token that was
+	// accepted for the request before is worth here
 
 	cfg = ap_get_module_config(r->per_dir_config, &oauth2_module);
 	ctx = OAUTH2_APACHE_REQUEST_CTX(r, oauth2);
@@ -194,13 +321,11 @@ static int oauth2_check_user_id_handler(request_rec *r)
 		     r->parsed_uri.path, r->args, ap_is_initial_req(r));
 
 	if (strcasecmp((const char *)ap_auth_type(r), OAUTH2_AUTH_TYPE) == 0)
-		return oauth2_request_handler(cfg->source_token, cfg->verify,
-					      cfg->target_pass, ctx, true);
+		return oauth2_request_handler(r, cfg, ctx, true);
 
 	if (strcasecmp((const char *)ap_auth_type(r),
 		       OAUTH2_AUTH_TYPE_OPENIDC) == 0)
-		return oauth2_request_handler(cfg->source_token, cfg->verify,
-					      cfg->target_pass, ctx, false);
+		return oauth2_request_handler(r, cfg, ctx, false);
 
 	return DECLINED;
 }
@@ -300,7 +425,7 @@ OAUTH2_APACHE_CMD_ARGS1(oauth2, oauth2_cfg_dir_t, passphrase,
 OAUTH2_APACHE_CMD_ARGS2(oauth2, oauth2_cfg_dir_t, cache, oauth2_cfg_set_cache,
 			NULL)
 OAUTH2_APACHE_CMD_ARGS3(oauth2, oauth2_cfg_dir_t, token_verify,
-			oauth2_cfg_token_verify_add_options, &cfg->verify)
+			oauth2_cfg_dir_token_verify_add, cfg)
 OAUTH2_APACHE_CMD_ARGS2(oauth2, oauth2_cfg_dir_t, accept_token_in,
 			oauth2_cfg_source_token_set_accept_in,
 			cfg->source_token)
